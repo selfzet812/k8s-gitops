@@ -1,0 +1,45 @@
+---
+{{- if .Values.migrations.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Values.migrations.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: migration-job
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "1"
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  template:
+    spec:
+      {{- if .Values.app.imagePullSecret }}
+      imagePullSecrets:
+        - name: {{ .Values.app.imagePullSecret }}
+      {{- end }}
+      restartPolicy: Never
+      containers:
+        - name: job
+          image: "{{ .Values.app.image.repository }}:{{ .Values.app.image.tag }}"
+          command: ["python", "manage.py", "migrate", "--noinput"]
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.externalSecret.targetSecretName }}
+            - configMapRef:
+                name: {{ .Values.configMap.name }}
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.configMap.name }}
+                  key: DB_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.externalSecret.targetSecretName }}
+                  key: DB_PASSWORD
+{{- end }}

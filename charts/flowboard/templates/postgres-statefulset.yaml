@@ -1,0 +1,73 @@
+---
+{{- if .Values.postgres.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Values.postgres.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "flowboard.postgresLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.postgres.replicas }}
+  serviceName: {{ .Values.postgres.serviceName }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres-st
+  template:
+    metadata:
+      labels:
+        {{- include "flowboard.postgresLabels" . | nindent 8 }}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: {{ .Values.postgres.nodeAffinityLabelKey }}
+                    operator: In
+                    values:
+                      - {{ .Values.postgres.nodeAffinityLabelValue }}
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image }}
+          ports:
+            - containerPort: {{ .Values.postgres.port }}
+          resources:
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          volumeMounts:
+            - mountPath: {{ .Values.postgres.storage.mountPath | quote }}
+              name: postgrespvc
+          env:
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.configMap.name }}
+                  key: POSTGRES_DB
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.configMap.name }}
+                  key: DB_USER
+            - name: POSTGRES_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.configMap.name }}
+                  key: POSTGRES_HOST
+            - name: POSTGRES_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.configMap.name }}
+                  key: POSTGRES_PORT
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.externalSecret.targetSecretName }}
+                  key: DB_PASSWORD
+      volumes:
+        - name: postgrespvc
+          persistentVolumeClaim:
+            claimName: {{ .Values.postgres.storage.pvcName }}
+      securityContext:
+        runAsUser: 999
+        fsGroup: 999
+{{- end }}

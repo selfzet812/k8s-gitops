@@ -1,0 +1,6 @@
+apiVersion: v2
+name: flowboard
+description: Helm chart for Flowboard Django + PostgreSQL stack
+type: application
+version: 0.1.0
+appVersion: "1.1"

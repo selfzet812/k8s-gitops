@@ -1,0 +1,19 @@
+---
+{{- if .Values.postgres.enabled }}
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ .Values.postgres.storage.pvName }}
+  labels:
+    app.kubernetes.io/name: {{ .Values.postgres.storage.pvName }}
+    app.kubernetes.io/instance: manual
+spec:
+  storageClassName: {{ .Values.postgres.storage.storageClassName }}
+  capacity:
+    storage: {{ .Values.postgres.storage.pvSize }}
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  hostPath:
+    path: {{ .Values.postgres.storage.hostPath | quote }}
+{{- end }}

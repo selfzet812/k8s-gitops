@@ -1,0 +1,85 @@
+app:
+  name: my-app
+  repliceaCount: 2
+  image:
+    repository: ghcr.io/selfzet812/testdjng
+    tag: "sha-99f72b4"
+    pullPolicy: IfNotPresent
+  imagePullSecret: ghcr-login-secret
+  command:
+    - gunicorn
+    - --bind
+    - 0.0.0.0:8000
+    - config.wsgi:application
+    - --workers
+    - "3"
+  port: "8000"
+  resources:
+    requests:
+      memory: "256Mi"
+      cpu: "500m"
+    limits:
+      memory: "512Mi"
+      cpu: "1000m"
+service:
+  name: servcie-app
+  port: 80
+  targetPort: 8000
+ingress:
+  enabled: true 
+  name: app-ingress
+  className: traefik
+  host: ""
+configMap:
+  name: devops-cm-01
+  data:
+    DJANGO_DEBUG: "False"
+    DJANGO_ALLOWED_HOSTS: "*"
+    POSTGRES_HOST: "headless-service-postgres"
+    POSTGRES_PORT: "5432"
+    POSTGRES_DB: "flowboard"
+    DB_USER: "ilya"
+externalSecret:
+  enabled: true
+  name: devops-external-secret
+  refreshInterval: 1h
+  clusterSecretStoreName: aws-ssm-store
+  targetSecretName: devops-secret-01
+  ssmKeys:
+    dbPassword: /flowboard/db_password
+    djangoSecretKey: /flowboard/django_secret_key
+migrations:
+  enabled: true
+  name: migration-jb
+  backoffLimit: 3
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "256Mi"
+    limits:
+      cpu: "1000m"
+      memory: "512Mi"
+postgres:
+  enabled: true
+  name: postgres
+  serviceName: headless-service-postgres
+  image: postgres:18
+  port: 5432
+  replicas: 1
+  nodeAffinityLabelKey: topology.kubernetes.io/forAffinity
+  nodeAffinityLabelValue: postgres
+  storage:
+    storageClassName: manual
+    pvName: postgres-pv-01
+    pvcName: postgres-pvc-01
+    pvSize: 2Gi
+    pvcSize: 1Gi
+    hostPath: /mnt/data
+    mountPath: /var/lib/postgresql/docker
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "200Mi"
+    limits:
+      cpu: "1000m"
+      memory: "500Mi"

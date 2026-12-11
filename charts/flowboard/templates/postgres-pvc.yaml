@@ -1,0 +1,20 @@
+---
+{{- if .Values.postgres.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Values.postgres.storage.pvcName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Values.postgres.storage.pvcName }}
+spec:
+  storageClassName: {{ .Values.postgres.storage.storageClassName }}
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.postgres.storage.pvcSize }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Values.postgres.storage.pvName }}
+{{- end }}
