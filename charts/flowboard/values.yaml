@@ -1,6 +1,6 @@
 app:
   name: my-app
-  repliceaCount: 2
+  replicaCount: 2
   image:
     repository: ghcr.io/selfzet812/testdjng
     tag: "sha-99f72b4"
@@ -13,7 +13,7 @@ app:
     - config.wsgi:application
     - --workers
     - "3"
-  port: "8000"
+  port: 8000
   resources:
     requests:
       memory: "256Mi"
@@ -22,7 +22,7 @@ app:
       memory: "512Mi"
       cpu: "1000m"
 service:
-  name: servcie-app
+  name: service-app
   port: 80
   targetPort: 8000
 ingress:
