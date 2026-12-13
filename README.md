@@ -1,96 +1,120 @@
-# FlowBoard — Kubernetes & GitOps Manifests (`tmp-k8s`)
+# FlowBoard — Kubernetes GitOps & Helm Chart
 
-Инфраструктурный GitOps-репозиторий с манифестами Kubernetes для деплоя веб-приложения **[FlowBoard](https://github.com/selfzet812/testdjng)** (Django 5 + Gunicorn + PostgreSQL 18).
+GitOps infrastructure repository packaging and deploying **[FlowBoard](https://github.com/selfzet812/testdjng)** (Django 5 + Gunicorn + PostgreSQL 18) to Kubernetes using a custom **Helm chart**, **Argo CD**, **Argo CD Image Updater**, **External Secrets Operator (AWS SSM)**, and **Traefik**.
 
-Репозиторий спроектирован по **Pull-модели GitOps**: исходный код приложения и CI-пайплайн изолированы в отдельном репозитории, в Git не хранится ни одного открытого секрета, а доставка новых версий в кластер выполняется автоматически связкой **Argo CD + Argo CD Image Updater + Kustomize**.
+Designed around the **Pull-GitOps model**: application source code and CI live in a separate repository, zero plaintext secrets are stored in Git, and new immutable container builds (`sha-*`) are automatically written back to `charts/flowboard/values.yaml` and rolled out via ordered Argo CD Sync Waves.
 
 ---
 
-## Стек и архитектура
+## Architecture
 
-- **GitOps & CD:** Argo CD + Argo CD Image Updater (`write-back-method: git` через Kustomize)
-- **Управление секретами:** External Secrets Operator (ESO) + **AWS SSM Parameter Store** (`SecureString` / KMS, регион `eu-central-1`)
-- **Ingress-контроллер:** **Traefik** (`networking.k8s.io/v1`)
-- **База данных:** PostgreSQL 18 (`StatefulSet` + Headless `Service` + жёсткая привязка к выделенной ноде через `nodeAffinity`)
-- **Приложение:** Django + Gunicorn (`Deployment`, 2 реплики, Zero-Downtime `RollingUpdate`, автоматические миграции через `Job` на Sync Wave)
+```mermaid
+flowchart LR
+    subgraph CI["Application CI (selfzet812/testdjng)"]
+        PUSH["git push main"] --> GHA["GitHub Actions<br/>ruff · unit · PG18 integration · pip-audit · buildx"]
+        GHA --> GHCR[("GHCR<br/>ghcr.io/selfzet812/testdjng:sha-*")]
+    end
+
+    subgraph K8S["Kubernetes Cluster (AWS EC2)"]
+        IU["Argo CD Image Updater"] -- "1. Polls newest sha-* build" --> GHCR
+        IU -- "2. Commits app.image.tag to values.yaml" --> REPO[("GitOps Repo<br/>charts/flowboard")]
+        ARGO["Argo CD Controller"] -- "3. Renders Helm & applies Sync Waves" --> REPO
+        ESO["External Secrets Operator"] -- "Syncs KMS SecureStrings" --> SSM[("AWS SSM Parameter Store<br/>eu-central-1")]
+        TRAEFIK["Traefik Ingress"] --> SVC["Service: service-app (:80)"]
+        SVC --> APP["Deployment: my-app<br/>2x Gunicorn Pods (:8000)"]
+        JOB["Job: migration-jb<br/>Sync Wave 1"] --> PG[("StatefulSet: postgres:18<br/>Headless Service (:5432)")]
+        APP --> PG
+    end
+```
+
+### Core Stack
+
+- **Packaging:** Custom Helm v3 chart (`charts/flowboard`) with conditional sub-components (`postgres.enabled`, `migrations.enabled`, `externalSecret.enabled`, `ingress.enabled`) and `checksum/config` pod rollover annotations.
+- **GitOps & Continuous Delivery:** **Argo CD** (`automated` sync, `prune`, `selfHeal`) + **Argo CD Image Updater** (`newest-build` strategy writing back directly to `helmvalues:values.yaml`).
+- **Secrets Management:** **External Secrets Operator (ESO)** backed by **AWS Systems Manager (SSM) Parameter Store** (`SecureString` / KMS).
+- **Ingress:** **Traefik** (`networking.k8s.io/v1`).
+- **Stateful Storage:** **PostgreSQL 18** `StatefulSet` running as non-root (`999:999`), pinned to a dedicated storage node via `requiredDuringSchedulingIgnoredDuringExecution` `nodeAffinity`.
+
+---
+
+## Repository Structure
 
 ```text
-[GitHub: selfzet812/testdjng]
-       │  git push
-       ▼
-[GitHub Actions CI] ──(ruff, unit, integration, pip-audit, buildx)──► [GHCR: ghcr.io/selfzet812/testdjng:sha-*]
-                                                                                      ▲
-[Кластер Kubernetes (AWS EC2)]                                                        │
-  ├── argocd-image-updater  ──────────(опрашивает новые sha-* теги в GHCR)────────────┘
-  │         │
-  │         ▼ (авто-коммит нового newTag в manifests/kustomization.yaml)
-  ├── [GitHub: selfzet812/tmp-k8s]
-  │         ▲
-  ├── argocd-application-controller ──(тянет манифесты и раскатывает по Sync Waves)
-  ├── external-secrets ───────────────(тянет секреты из AWS SSM Parameter Store)
-  └── traefik ────────────────────────(принимает внешний HTTP/HTTPS трафик)
+.
+├── README.md
+└── charts/
+    └── flowboard/
+        ├── Chart.yaml
+        ├── values.yaml
+        └── templates/
+            ├── _helpers.tpl                 # Shared application and database selector labels
+            ├── external-secret.yaml         # Wave -1: AWS SSM -> Kubernetes Secret (devops-secret-01)
+            ├── configmap.yaml               # Wave  0: Non-sensitive environment configuration
+            ├── postgres-pv.yaml             # Wave  0: PersistentVolume (Retain policy)
+            ├── postgres-pvc.yaml            # Wave  0: PersistentVolumeClaim bound via label selector
+            ├── postgres-service.yaml        # Wave  0: Headless Service (clusterIP: None) for stable DNS
+            ├── postgres-statefulset.yaml    # Wave  0: PostgreSQL 18 StatefulSet with nodeAffinity
+            ├── service.yaml                 # Wave  0: ClusterIP Service (80 -> 8000)
+            ├── ingress.yaml                 # Wave  0: Traefik Ingress route
+            ├── migration-job.yaml           # Wave  1: Pre-rollout Django DB migration Job hook
+            └── deployment.yaml              # Wave  2: Gunicorn Deployment (maxUnavailable: 0, maxSurge: 1)
 ```
 
 ---
 
-## Структура папки `manifests/` и порядок раскатки (Sync Waves)
+## Rollout Ordering (Argo CD Sync Waves)
 
-Все ресурсы деплоятся в изолированный неймспейс **`devops-project`**. Чтобы исключить состояние гонки (когда поды приложения или миграции стартуют раньше секретов и базы данных), порядок выкатки выстроен волнами Argo CD (`argocd.argoproj.io/sync-wave`):
+To prevent race conditions where application pods or schema migrations start before secrets or database storage are ready, resources are sequenced across four waves:
 
-| Волна | Файл | Ресурс | Назначение |
-| :--- | :--- | :--- | :--- |
-| **`-1`** | `external-secret.yaml` | `ExternalSecret` (`devops-external-secret`) | Первым делом забирает `/flowboard/db_password` и `/flowboard/django_secret_key` из AWS SSM и создаёт в кластере `Secret` `devops-secret-01`. |
-| **`0`** | `namespace.yaml` | `Namespace` (`devops-project`) | Рабочий неймспейс приложения. |
-| **`0`** | `configmap.yaml` | `ConfigMap` (`devops-cm-01`) | Несекретные настройки окружения (`POSTGRES_HOST`, `POSTGRES_DB`, `DB_USER` и т.д.). |
-| **`0`** | `postgres-pv.yaml` | `PersistentVolume` (`postgres-pv-01`) | Постоянный том `2Gi` (`hostPath: /mnt/data`, политика `Retain`, класс `manual`). |
-| **`0`** | `postgres-pvc.yaml` | `PersistentVolumeClaim` (`postgres-pvc-01`) | Запрос тома `1Gi` с жёсткой привязкой по селектору метки `app.kubernetes.io/name: postgres-pv-01`. |
-| **`0`** | `postgres-service.yaml` | `Service` (`headless-service-postgres`) | Headless-сервис (`clusterIP: None`) на порт `5432` для стабильного DNS-имени пода БД. |
-| **`0`** | `postgres-statefulset.yaml` | `StatefulSet` (`postgres`) | СУБД `postgres:18` под непривилегированным UID/GID `999:999` с жёстким `nodeAffinity`. |
-| **`0`** | `service.yaml` | `Service` (`service-app`) | Внутренний `ClusterIP` (`80 -> 8000`) перед подами `my-app` (без аннотации, создаётся на базовой волне `0`). |
-| **`0`** | `ingress.yaml` | `Ingress` (`app-ingress`) | Входной маршрут для контроллера **Traefik** (`ingressClassName: traefik`, базовая волна `0`). |
-| **`1`** | `migration-job.yaml` | `Job` (`migration-jb`) | Одноразовый хук миграций (`python manage.py migrate --noinput`). Стартует только после готовности БД, старый Job пересоздаётся политикой `BeforeHookCreation`. |
-| **`2`** | `deployment.yaml` | `Deployment` (`my-app`) | 2 реплики Gunicorn (`maxUnavailable: 0`, `maxSurge: 1`), `livenessProbe` / `readinessProbe` на порт `8000`. Обновляется строго последним — после успешного завершения миграций. |
-| — | `kustomization.yaml` | `Kustomization` | Оглавление всех 11 ресурсов и точка автоматической подмены тега образа (`images.newTag`) для `Argo CD Image Updater`. |
+| Wave | Template | Kind | Purpose |
+| :---: | :--- | :--- | :--- |
+| **`-1`** | `external-secret.yaml` | `ExternalSecret` | Pulls `/flowboard/db_password` and `/flowboard/django_secret_key` from AWS SSM and materializes `Secret/devops-secret-01` first. |
+| **`0`** | `configmap.yaml`, `postgres-*.yaml`, `service.yaml`, `ingress.yaml` | `ConfigMap`, `PV`, `PVC`, `Service`, `StatefulSet`, `Ingress` | Provisions runtime configuration, persistent database storage, PostgreSQL 18 instance, and internal/external networking. |
+| **`1`** | `migration-job.yaml` | `Job` (`Sync` hook) | Executes `python manage.py migrate --noinput` against the new image tag (`BeforeHookCreation` cleanup policy). |
+| **`2`** | `deployment.yaml` | `Deployment` | Performs a zero-downtime `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`) of Gunicorn pods only after migrations succeed. |
 
 ---
 
-## Обязательная подготовка кластера перед деплоем (Prerequisites)
+## Key `values.yaml` Parameters
 
-### 1. Маркировка ноды и подготовка диска под PostgreSQL (`nodeAffinity` + `hostPath`)
-
-Так как том `postgres-pv-01` использует локальную директорию `hostPath: /mnt/data` (`ReadWriteOnce`), под базы данных **не должен** случайно переезжать на другие воркер-ноды при перезапусках (иначе он окажется на ноде с пустой папкой `/mnt/data`).
-
-В `postgres-statefulset.yaml` прописано жёсткое правило `requiredDuringSchedulingIgnoredDuringExecution`: под `postgres-0` может быть запланирован **только** на ноду с кастомным лейблом **`topology.kubernetes.io/forAffinity=postgres`**.
-
-Перед первым запуском:
-
-1. Выбери целевую воркер-ноду для БД и навесь на неё метку:
-   ```bash
-   kubectl get nodes
-   kubectl label nodes <ИМЯ_ВОРКЕР_НОДЫ> topology.kubernetes.io/forAffinity=postgres
-   ```
-   *(Проверить метку: `kubectl get nodes --show-labels | grep forAffinity`).*
-
-2. Зайди по SSH на **эту же самую воркер-ноду** и подготовь директорию `/mnt/data` с правами пользователя `postgres` внутри контейнера (`UID 999` / `GID 999`, как задано в `securityContext`):
-   ```bash
-   sudo mkdir -p /mnt/data
-   sudo chown -R 999:999 /mnt/data
-   sudo chmod 700 /mnt/data
-   ```
+| Parameter | Default | Description |
+| :--- | :--- | :--- |
+| `app.replicaCount` | `2` | Number of Gunicorn application replicas |
+| `app.image.repository` | `ghcr.io/selfzet812/testdjng` | Container image repository in GHCR |
+| `app.image.tag` | `"sha-99f72b4"` | Immutable Git SHA image tag (managed by Argo CD Image Updater) |
+| `app.imagePullSecret` | `ghcr-login-secret` | Kubernetes `docker-registry` secret for private GHCR pulls |
+| `ingress.enabled` | `true` | Enables `Ingress` manifest rendering |
+| `ingress.className` | `traefik` | Target Ingress controller class |
+| `externalSecret.enabled` | `true` | Enables AWS SSM `ExternalSecret` sync |
+| `externalSecret.clusterSecretStoreName` | `aws-ssm-store` | Name of the ESO `ClusterSecretStore` |
+| `migrations.enabled` | `true` | Runs Django schema migration `Job` on Wave `1` |
+| `postgres.enabled` | `true` | Deploys in-cluster PostgreSQL `StatefulSet` (set `false` when using AWS RDS) |
 
 ---
 
-### 2. Секреты в AWS SSM Parameter Store и External Secrets Operator
+## Cluster Prerequisites
 
-В репозитории нет файла `secret.yaml`. Перед деплоем:
+### 1. Storage Node Labeling (`nodeAffinity` + `hostPath`)
 
-1. В консоли **AWS Systems Manager -> Parameter Store** (регион `eu-central-1`) создай `SecureString` параметры:
-   - `/flowboard/db_password` — пароль пользователя БД (`ilya`)
-   - `/flowboard/django_secret_key` — секретный ключ Django
-   - `/flowboard/github_token` — Classic PAT GitHub (`repo` + `read:packages`) для Argo CD и Image Updater
-2. Выдай воркер-нодам EC2 IAM-роль с политикой `AmazonSSMReadOnlyAccess` и установи `IMDSv2 Metadata response hop limit = 2` (чтобы поды ESO имели доступ к метаданным ноды через CNI).
-3. Установи **External Secrets Operator** через Helm и примени `ClusterSecretStore` с именем `aws-ssm-store`.
-4. Создай в неймспейсе `devops-project` pull-секрет `ghcr-login-secret` для скачивания приватных образов кубером из `ghcr.io`:
+Because the local volume uses `ReadWriteOnce` host storage, `postgres-0` is strictly pinned to a designated worker node:
+
+```bash
+# 1. Label the target database worker node:
+kubectl label nodes <WORKER_NODE_NAME> topology.kubernetes.io/forAffinity=postgres
+
+# 2. On that worker node, prepare the data directory for UID/GID 999 (postgres):
+sudo mkdir -p /mnt/data
+sudo chown -R 999:999 /mnt/data
+sudo chmod 700 /mnt/data
+```
+
+### 2. AWS SSM Parameter Store & External Secrets Operator
+
+1. Create `SecureString` parameters in **AWS SSM Parameter Store** (`eu-central-1`):
+   - `/flowboard/db_password`
+   - `/flowboard/django_secret_key`
+2. Attach an IAM Instance Profile with `AmazonSSMReadOnlyAccess` to worker nodes (with IMDSv2 hop limit set to `2`) and configure `ClusterSecretStore/aws-ssm-store`.
+3. Create the GHCR pull secret in the target namespace:
    ```bash
    kubectl create namespace devops-project
    kubectl create secret docker-registry ghcr-login-secret \
@@ -100,42 +124,78 @@
      --docker-password=<GITHUB_PAT_READ_PACKAGES>
    ```
 
----
+### 3. Argo CD `Application` & `ImageUpdater`
 
-### 3. Установка Ingress-контроллера Traefik
+Point Argo CD at `charts/flowboard` and configure `Argo CD Image Updater` (`v1alpha1`) to write new `sha-*` tags back to `values.yaml`:
 
-В качестве входного контроллера используется **Traefik**:
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: flowboard
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/selfzet812/tmp-k8s.git
+    targetRevision: main
+    path: charts/flowboard
+    helm:
+      releaseName: flowboard
+      valueFiles:
+        - values.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: devops-project
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+```
 
-```bash
-helm repo add traefik https://traefik.github.io/charts
-helm repo update
-
-helm install traefik traefik/traefik \
-  --namespace traefik --create-namespace \
-  --set service.spec.type=NodePort \
-  --set ports.web.nodePort=30080 \
-  --set ports.websecure.nodePort=30443
+```yaml
+apiVersion: argocd-image-updater.argoproj.io/v1alpha1
+kind: ImageUpdater
+metadata:
+  name: flowboard-updater
+  namespace: argocd
+spec:
+  applicationRefs:
+    - namePattern: "flowboard"
+      writeBackConfig:
+        method: "git"
+        gitConfig:
+          branch: "main"
+          writeBackTarget: "helmvalues:values.yaml"
+      images:
+        - alias: "app"
+          imageName: "ghcr.io/selfzet812/testdjng"
+          commonUpdateSettings:
+            updateStrategy: "newest-build"
+            allowTags: "regexp:^sha-[0-9a-f]+$"
+          manifestTargets:
+            helm:
+              name: "app.image.repository"
+              tag: "app.image.tag"
 ```
 
 ---
 
-### 4. Деплой через Argo CD и автообновление образов
-
-1. Установи **Argo CD** и **Argo CD Image Updater** в неймспейс `argocd`.
-2. Подключи секреты `tmp-k8s-repo-creds` и `ghcr-updater-secret` (через `ExternalSecret` из AWS SSM) и настрой `argocd-image-updater-config` для реестра `ghcr.io`.
-3. Примени манифест `Application` (указывающий на `path: manifests`, ветка `main`, `automated: { prune: true, selfHeal: true }`) и ресурс `ImageUpdater` со стратегией `newest-build` (`allowTags: "regexp:^sha-[0-9a-f]+$"`).
-
----
-
-## Быстрая проверка состояния в кластере
+## Local Validation & Verification
 
 ```bash
-# Проверить склейку Kustomize локально перед коммитом:
-kubectl kustomize ./manifests
+# 1. Lint Helm chart syntax and templates:
+helm lint ./charts/flowboard
 
-# Проверить синхронизацию секрета из AWS SSM:
-kubectl get externalsecret,secret -n devops-project
+# 2. Render full Kubernetes manifests locally prior to commit:
+helm template flowboard ./charts/flowboard --namespace devops-project
 
-# Проверить статус БД, миграции, подов приложения и ингресса:
-kubectl get pods,pvc,svc,ingress -n devops-project -o wide
+# 3. Verify image tag override rendering across Deployment and Migration Job:
+helm template flowboard ./charts/flowboard --namespace devops-project \
+  --set app.image.tag=sha-test123 | grep "image:"
+
+# 4. Inspect live resources in the cluster:
+kubectl get externalsecret,secret,pods,pvc,svc,ingress -n devops-project -o wide
 ```
