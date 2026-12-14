@@ -1,6 +1,6 @@
-# FlowBoard — Kubernetes GitOps & Helm Chart
+# Kubernetes GitOps & Helm Charts (`k8s-gitops`)
 
-GitOps infrastructure repository packaging and deploying **[FlowBoard](https://github.com/selfzet812/testdjng)** (Django 5 + Gunicorn + PostgreSQL 18) to Kubernetes using a custom **Helm chart**, **Argo CD**, **Argo CD Image Updater**, **External Secrets Operator (AWS SSM)**, and **Traefik**.
+Multi-application GitOps infrastructure repository managing custom **Helm charts** for Kubernetes workloads (starting with **[FlowBoard](https://github.com/selfzet812/flowboard)** — Django 5 + Gunicorn + PostgreSQL 18) using **Argo CD**, **Argo CD Image Updater**, **External Secrets Operator (AWS SSM)**, and **Traefik**.
 
 Designed around the **Pull-GitOps model**: application source code and CI live in a separate repository, zero plaintext secrets are stored in Git, and new immutable container builds (`sha-*`) are automatically written back to `charts/flowboard/values.yaml` and rolled out via ordered Argo CD Sync Waves.
 
@@ -10,9 +10,9 @@ Designed around the **Pull-GitOps model**: application source code and CI live i
 
 ```mermaid
 flowchart LR
-    subgraph CI["Application CI (selfzet812/testdjng)"]
+    subgraph CI["Application CI (selfzet812/flowboard)"]
         PUSH["git push main"] --> GHA["GitHub Actions<br/>ruff · unit · PG18 integration · pip-audit · buildx"]
-        GHA --> GHCR[("GHCR<br/>ghcr.io/selfzet812/testdjng:sha-*")]
+        GHA --> GHCR[("GHCR<br/>ghcr.io/selfzet812/flowboard:sha-*")]
     end
 
     subgraph K8S["Kubernetes Cluster (AWS EC2)"]
@@ -80,7 +80,7 @@ To prevent race conditions where application pods or schema migrations start bef
 | Parameter | Default | Description |
 | :--- | :--- | :--- |
 | `app.replicaCount` | `2` | Number of Gunicorn application replicas |
-| `app.image.repository` | `ghcr.io/selfzet812/testdjng` | Container image repository in GHCR |
+| `app.image.repository` | `ghcr.io/selfzet812/flowboard` | Container image repository in GHCR |
 | `app.image.tag` | `"sha-99f72b4"` | Immutable Git SHA image tag (managed by Argo CD Image Updater) |
 | `app.imagePullSecret` | `ghcr-login-secret` | Kubernetes `docker-registry` secret for private GHCR pulls |
 | `ingress.enabled` | `true` | Enables `Ingress` manifest rendering |
@@ -137,7 +137,7 @@ metadata:
 spec:
   project: default
   source:
-    repoURL: https://github.com/selfzet812/tmp-k8s.git
+    repoURL: https://github.com/selfzet812/k8s-gitops.git
     targetRevision: main
     path: charts/flowboard
     helm:
@@ -171,7 +171,7 @@ spec:
           writeBackTarget: "helmvalues:values.yaml"
       images:
         - alias: "app"
-          imageName: "ghcr.io/selfzet812/testdjng"
+          imageName: "ghcr.io/selfzet812/flowboard"
           commonUpdateSettings:
             updateStrategy: "newest-build"
             allowTags: "regexp:^sha-[0-9a-f]+$"

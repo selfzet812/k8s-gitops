@@ -2,7 +2,7 @@ app:
   name: my-app
   replicaCount: 2
   image:
-    repository: ghcr.io/selfzet812/testdjng
+    repository: ghcr.io/selfzet812/flowboard
     tag: "sha-99f72b4"
     pullPolicy: IfNotPresent
   imagePullSecret: ghcr-login-secret
